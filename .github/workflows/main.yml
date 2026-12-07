@@ -20,10 +20,14 @@ name: Release
 #
 # Builds run in parallel after create-release. All three run on a Mac, because
 # the connector's own packaging scripts use Mac tools (the Windows one too):
-#   windows      -> macos-26         NSIS installer (.exe), not signed
-#   macos-arm64  -> macos-26         Apple Silicon disk image (.dmg), signed ad hoc
-#   macos-x64    -> macos-15-intel   Intel disk image (.dmg), signed ad hoc
-# Nothing is signed with a certificate or notarized yet.
+#   windows      -> macos-15-intel   NSIS installer (.exe)
+#   macos-arm64  -> macos-26         Apple Silicon disk image (.dmg)
+#   macos-x64    -> macos-15-intel   Intel disk image (.dmg)
+#
+# Signing: this workflow loads the certificates and hands them to the packaging
+# scripts (MAC_SIGN_IDENTITY, APPLE_*, WIN_SIGN_PFX, WIN_SIGN_PASSWORD). The
+# scripts do the signing and the notarization. A tag whose scripts do not read
+# these yet still builds, unsigned.
 # ---------------------------------------------------------------------------
 
 on:
@@ -80,7 +84,7 @@ jobs:
       matrix:
         include:
           - name: windows
-            runner: macos-26
+            runner: macos-15-intel    # any Mac will do; the arm64 runners are often short
             platform: win64
             package: package:windows
             files: dist/WalnutConnector-Setup-*.exe
@@ -128,9 +132,9 @@ jobs:
           path: src/playwright-browsers/${{ matrix.platform }}
           key: pw-${{ matrix.platform }}-${{ matrix.runner }}-${{ hashFiles('src/bun.lock') }}
 
-      - name: Install NSIS (writes the Windows installer)
+      - name: Install NSIS and osslsigncode (write and sign the Windows installer)
         if: matrix.platform == 'win64'
-        run: brew install makensis
+        run: brew install makensis osslsigncode
 
       - name: Install dependencies
         working-directory: src
@@ -140,8 +144,54 @@ jobs:
         working-directory: src
         run: bun run prepare:browsers:${{ matrix.platform }}
 
+      # The certificates are loaded only now, after the dependency installs, so
+      # no install script runs while a certificate is within reach.
+      - name: Load the Mac signing certificate
+        if: matrix.platform != 'win64'
+        env:
+          MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          printf '%s' "$MAC_CSC_LINK" | base64 --decode > "$RUNNER_TEMP/mac.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/mac.p12" -k "$KEYCHAIN" -P "$MAC_CSC_KEY_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security >/dev/null
+          rm "$RUNNER_TEMP/mac.p12"
+          # Lets codesign use the key without a prompt nobody can answer.
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/Developer ID Application/ { print $2; exit }')
+          if [ -z "$IDENTITY" ]; then
+            echo "The MAC_CSC_LINK secret holds no usable 'Developer ID Application' certificate."
+            exit 1
+          fi
+          security find-identity -v -p codesigning "$KEYCHAIN" | sed 's/^ *[0-9]*) [0-9A-F]* /certificate: /'
+          echo "MAC_SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Load the Windows signing certificate
+        if: matrix.platform == 'win64'
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          printf '%s' "$WIN_CSC_LINK" | base64 --decode > "$RUNNER_TEMP/win.pfx"
+          # Fails here, with a clear reason, if the file or its password is wrong.
+          openssl pkcs12 -in "$RUNNER_TEMP/win.pfx" -passin env:WIN_CSC_KEY_PASSWORD -nokeys -legacy 2>/dev/null | openssl x509 -noout -enddate \
+            || openssl pkcs12 -in "$RUNNER_TEMP/win.pfx" -passin env:WIN_CSC_KEY_PASSWORD -nokeys | openssl x509 -noout -enddate
+          echo "WIN_SIGN_PFX=$RUNNER_TEMP/win.pfx" >> "$GITHUB_ENV"
+
+      # The packaging scripts sign when they are given these, and build unsigned
+      # (Mac: ad hoc) when they are not.
       - name: Build the installer
         working-directory: src
+        env:
+          APPLE_ID: ${{ matrix.platform != 'win64' && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ matrix.platform != 'win64' && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ matrix.platform != 'win64' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          WIN_SIGN_PASSWORD: ${{ matrix.platform == 'win64' && secrets.WIN_CSC_KEY_PASSWORD || '' }}
         run: bun run ${{ matrix.package }}
 
       - name: Upload to the release
