@@ -1,0 +1,152 @@
+name: Release
+
+# ---------------------------------------------------------------------------
+# Walnut Connector release pipeline.
+#
+# IMPORTANT: this workflow must live in the GitHub repo (walnutai-labs/Walnut-Connector).
+# The source of truth is self-hosted GitLab, which only answers allowlisted IPs,
+# so GitHub runners cannot clone it. A Jenkins job (which can reach GitLab) pushes
+# the tag as a one-commit snapshot (no history) to the private repo
+# walnutai-labs/walnut-connector-src and starts this workflow. Each runner clones
+# that snapshot, so this public repo holds only the releases, the README and
+# this file.
+#
+# Trigger: run the Jenkins job with the tag (already pushed to GitLab), e.g.
+# v0.3.0 (production) or v0.3.0-dev.1 / v0.3.0-qa.1 (internal). Starting this
+# workflow by hand only works for a tag Jenkins has already pushed there.
+# Tags with a "-suffix" are published as GitHub pre-releases.
+#
+# The version in the installers comes from the tag, not from package.json.
+#
+# Builds run in parallel after create-release. All three run on a Mac, because
+# the connector's own packaging scripts use Mac tools (the Windows one too):
+#   windows      -> macos-26         NSIS installer (.exe), not signed
+#   macos-arm64  -> macos-26         Apple Silicon disk image (.dmg), signed ad hoc
+#   macos-x64    -> macos-15-intel   Intel disk image (.dmg), signed ad hoc
+# Nothing is signed with a certificate or notarized yet.
+# ---------------------------------------------------------------------------
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Git tag to build (Jenkins must already have pushed its snapshot). e.g. v0.3.0 or v0.3.0-dev.1"
+        required: true
+      draft:
+        description: "Trial run: keep the release as a draft, which only members of this repo can see"
+        type: boolean
+        default: false
+
+# contents: gh release create/upload with the default GITHUB_TOKEN
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.inputs.tag }}
+
+jobs:
+  # Create the release once, up front, so the parallel build jobs only upload
+  # (avoids a race where multiple jobs try to create the same release).
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure the GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          DRAFT: ${{ github.event.inputs.draft }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "The tag must look like v0.3.0 or v0.3.0-dev.1, got: '$TAG'"
+            exit 1
+          fi
+          PRERELEASE=""
+          case "$TAG" in *-*) PRERELEASE="--prerelease" ;; esac
+          DRAFT_FLAG=""
+          if [ "$DRAFT" = "true" ]; then DRAFT_FLAG="--draft"; fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            # --target main: anchor the tag to this repo's main (the source commit
+            # lives in GitLab, so gh can't use it). The commit is just a label.
+            gh release create "$TAG" --target main --title "$TAG" --notes "Automated build for $TAG" $PRERELEASE $DRAFT_FLAG
+          fi
+
+  build:
+    needs: create-release
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            runner: macos-26
+            platform: win64
+            package: package:windows
+            files: dist/WalnutConnector-Setup-*.exe
+          - name: macos-arm64
+            runner: macos-26          # Apple Silicon, native arm64 build
+            platform: macarm64
+            package: package:mac
+            files: dist/WalnutConnector-*-macarm64.dmg
+          - name: macos-x64
+            runner: macos-15-intel    # Intel, native x64 build
+            platform: macx64
+            package: package:mac
+            files: dist/WalnutConnector-*-macx64.dmg
+    steps:
+      - name: Fetch source snapshot for the tag
+        env:
+          # Read-only token for the snapshot repo. The helper hands it to git for
+          # this one command; it is not written to the clone, so the dependency
+          # installs and build scripts that follow never see it.
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          git -c advice.detachedHead=false \
+              -c credential.helper= \
+              -c credential.helper='!f() { echo "username=x-access-token"; echo "password=$SOURCE_TOKEN"; }; f' \
+              clone --quiet --depth 1 --branch "$TAG" \
+              https://github.com/walnutai-labs/walnut-connector-src.git src
+
+      # The Bun version the project names in package.json ("packageManager").
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: src/package.json
+
+      - name: Set package version from tag
+        working-directory: src
+        run: |
+          VER="${TAG#v}" bun -e "const f = 'package.json'; const p = JSON.parse(await Bun.file(f).text()); p.version = process.env.VER; await Bun.write(f, JSON.stringify(p, null, 2) + '\n');"
+          grep '"version"' package.json
+
+      # Keyed on the lock file (it pins Playwright) and on the runner, whose
+      # macOS version decides which browser builds Playwright picks.
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: src/playwright-browsers/${{ matrix.platform }}
+          key: pw-${{ matrix.platform }}-${{ matrix.runner }}-${{ hashFiles('src/bun.lock') }}
+
+      - name: Install NSIS (writes the Windows installer)
+        if: matrix.platform == 'win64'
+        run: brew install makensis
+
+      - name: Install dependencies
+        working-directory: src
+        run: bun install --frozen-lockfile
+
+      - name: Download the browsers
+        working-directory: src
+        run: bun run prepare:browsers:${{ matrix.platform }}
+
+      - name: Build the installer
+        working-directory: src
+        run: bun run ${{ matrix.package }}
+
+      - name: Upload to the release
+        working-directory: src
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$TAG" ${{ matrix.files }} --clobber
