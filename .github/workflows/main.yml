@@ -20,7 +20,7 @@ name: Release
 #
 # Builds run in parallel after create-release. All three run on a Mac, because
 # the connector's own packaging scripts use Mac tools (the Windows one too):
-#   windows      -> macos-15-intel   NSIS installer (.exe)
+#   windows      -> macos-26         NSIS installer (.exe)
 #   macos-arm64  -> macos-26         Apple Silicon disk image (.dmg)
 #   macos-x64    -> macos-15-intel   Intel disk image (.dmg)
 #
@@ -84,7 +84,7 @@ jobs:
       matrix:
         include:
           - name: windows
-            runner: macos-15-intel    # any Mac will do; the arm64 runners are often short
+            runner: macos-26          # not an Intel Mac: Homebrew has no ready-made packages there, and the install step fails
             platform: win64
             package: package:windows
             files: dist/WalnutConnector-Setup-*.exe
